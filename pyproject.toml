@@ -1,0 +1,13 @@
+[project]
+name = "gpx-stage-editor"
+version = "0.1.0"
+description = "A small local web tool for selecting and cutting GPX stages."
+requires-python = ">=3.12"
+dependencies = [
+    "dash>=3.0",
+    "dash-leaflet>=1.1",
+    "gpxpy>=1.6",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
