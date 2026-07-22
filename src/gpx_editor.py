@@ -76,39 +76,74 @@ class GPXDocument:
         }
 
     def keep_range(self, start: int, end: int) -> bytes:
-        """Return a valid GPX document containing points from `start` through `end`."""
+        """Return a stage-free GPX document containing points from `start` through `end`."""
         self._validate_range(start, end)
-        return self._filtered_copy(set(range(start, end + 1)))
+        return self._document_with_segments([(start, end)])
 
     def remove_range(self, start: int, end: int) -> bytes:
-        """Return a GPX document with points from `start` through `end` removed."""
+        """Return a stage-free GPX document with points from `start` through `end` removed."""
         self._validate_range(start, end)
-        return self._filtered_copy(
-            set(range(len(self.points))) - set(range(start, end + 1))
+        ranges = [(0, start - 1), (end + 1, len(self.points) - 1)]
+        return self._document_with_segments(ranges)
+
+    def without_stages(self) -> bytes:
+        """Return every track point in a single track segment, keeping waypoints intact."""
+        return self._document_with_segments([(0, len(self.points) - 1)])
+
+    def with_stages(self, boundaries: list[int]) -> bytes:
+        """Return one GPX track whose segments are defined by ordered stage boundaries."""
+        ordered_boundaries = sorted(set(boundaries))
+        if len(ordered_boundaries) < 2:
+            raise ValueError("At least two distinct stage boundaries are required.")
+        for index in ordered_boundaries:
+            self._validate_range(index, index)
+        return self._document_with_segments(
+            list(zip(ordered_boundaries, ordered_boundaries[1:]))
         )
+
+    def reversed_path(self) -> bytes:
+        """Reverse track and segment order without modifying GPX waypoints."""
+        root = deepcopy(self.root)
+        tracks = [child for child in root if _local_name(child.tag) == "trk"]
+        for track in tracks:
+            root.remove(track)
+
+        for track in reversed(tracks):
+            segments = [child for child in track if _local_name(child.tag) == "trkseg"]
+            for segment in segments:
+                track.remove(segment)
+            for segment in reversed(segments):
+                track_points = [child for child in segment if _local_name(child.tag) == "trkpt"]
+                for point in track_points:
+                    segment.remove(point)
+                segment.extend(reversed(track_points))
+                track.append(segment)
+            root.append(track)
+
+        _register_namespace_from_tag(root.tag)
+        return ET.tostring(root, encoding="utf-8", xml_declaration=True)
 
     def _validate_range(self, start: int, end: int) -> None:
         if not 0 <= start <= end < len(self.points):
             raise ValueError("The selected point range is outside this GPX file.")
 
-    def _filtered_copy(self, indexes_to_keep: set[int]) -> bytes:
+    def _document_with_segments(self, ranges: list[tuple[int, int]]) -> bytes:
+        """Build a GPX copy with one track and a segment for each requested point range."""
         root = deepcopy(self.root)
-        index = 0
+        source_points = [element for element in root.iter() if _local_name(element.tag) == "trkpt"]
+        for track in [child for child in root if _local_name(child.tag) == "trk"]:
+            root.remove(track)
 
-        for parent in root.iter():
-            track_points = [child for child in list(parent) if _local_name(child.tag) == "trkpt"]
-            for point in track_points:
-                if index not in indexes_to_keep:
-                    parent.remove(point)
-                index += 1
-
-        # Empty segments are legal GPX but are not useful to GPS applications.
-        for parent in root.iter():
-            for child in list(parent):
-                if _local_name(child.tag) == "trkseg" and not any(
-                    _local_name(grandchild.tag) == "trkpt" for grandchild in child
-                ):
-                    parent.remove(child)
+        namespace = _namespace(root.tag)
+        track = ET.Element(f"{namespace}trk")
+        for start, end in ranges:
+            if start > end:
+                continue
+            self._validate_range(start, end)
+            segment = ET.SubElement(track, f"{namespace}trkseg")
+            segment.extend(deepcopy(source_points[start : end + 1]))
+        if list(track):
+            root.append(track)
 
         _register_namespace_from_tag(root.tag)
         return ET.tostring(root, encoding="utf-8", xml_declaration=True)
@@ -116,6 +151,10 @@ class GPXDocument:
 
 def _local_name(tag: str) -> str:
     return tag.rsplit("}", 1)[-1]
+
+
+def _namespace(tag: str) -> str:
+    return tag.rsplit("}", 1)[0] + "}" if tag.startswith("{") else ""
 
 
 def _child_float(element: ET.Element, name: str) -> float | None:

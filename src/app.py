@@ -45,8 +45,8 @@ def get_document(key: str) -> tuple[str, GPXDocument]:
     return filename, GPXDocument(content)
 
 
-def route_layers(document: GPXDocument, selection: dict[str, int] | None) -> list:
-    """Create OpenStreetMap layers, including selected-stage endpoints."""
+def route_layers(document: GPXDocument, cuts: dict[str, int | list[int] | None]) -> list:
+    """Create OpenStreetMap layers, including the configured stage boundaries."""
     preview = document.preview()
     positions = list(zip(preview["latitudes"], preview["longitudes"], strict=True))
     layers = [
@@ -61,9 +61,10 @@ def route_layers(document: GPXDocument, selection: dict[str, int] | None) -> lis
             children=dl.Tooltip("GPX route"),
         ),
     ]
-    if selection:
-        start = document.points[selection["start"]]
-        end = document.points[selection["end"]]
+    start_index = cuts.get("start")
+    end_index = cuts.get("end")
+    if isinstance(start_index, int):
+        start = document.points[start_index]
         layers.extend(
             [
                 dl.CircleMarker(
@@ -74,6 +75,12 @@ def route_layers(document: GPXDocument, selection: dict[str, int] | None) -> lis
                     fillOpacity=1,
                     children=dl.Tooltip("Selected stage starts here"),
                 ),
+            ]
+        )
+    if isinstance(end_index, int):
+        end = document.points[end_index]
+        layers.extend(
+            [
                 dl.CircleMarker(
                     center=[end.latitude, end.longitude],
                     radius=8,
@@ -83,6 +90,18 @@ def route_layers(document: GPXDocument, selection: dict[str, int] | None) -> lis
                     children=dl.Tooltip("Selected stage ends here"),
                 ),
             ]
+        )
+    for number, index in enumerate(cuts.get("middle", []), start=1):
+        point = document.points[index]
+        layers.append(
+            dl.CircleMarker(
+                center=[point.latitude, point.longitude],
+                radius=7,
+                color="#6f42c1",
+                fill=True,
+                fillOpacity=1,
+                children=dl.Tooltip(f"Stage split {number}"),
+            )
         )
     return layers
 
@@ -123,20 +142,57 @@ def make_download(content: bytes, filename: str):
     return dcc.send_bytes(lambda stream: stream.write(content), filename)
 
 
-def split_download(document: GPXDocument, start: int, end: int, stem: str):
+def stages_download(document: GPXDocument, cuts: dict[str, int | list[int] | None], stem: str):
+    """Return one GPX file per interval between the start, middle, and end points."""
+    start = cuts.get("start")
+    end = cuts.get("end")
+    if not isinstance(start, int) or not isinstance(end, int):
+        raise ValueError("Set a stage start and end point first.")
+    boundaries = sorted({start, *cuts.get("middle", []), end})
+    if len(boundaries) < 2:
+        raise ValueError("At least two distinct stage boundaries are required.")
+
     buffer = io.BytesIO()
-    ranges = {
-        "before": (0, start - 1),
-        "stage": (start, end),
-        "after": (end + 1, len(document.points) - 1),
-    }
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
-        for label, (range_start, range_end) in ranges.items():
-            if range_start <= range_end:
-                archive.writestr(
-                    f"{stem}_{label}.gpx", document.keep_range(range_start, range_end)
-                )
-    return make_download(buffer.getvalue(), f"{stem}_split.zip")
+        for number, (stage_start, stage_end) in enumerate(zip(boundaries, boundaries[1:]), start=1):
+            archive.writestr(
+                f"{stem}_stage_{number:02d}.gpx",
+                document.keep_range(stage_start, stage_end),
+            )
+    return make_download(buffer.getvalue(), f"{stem}_stages.zip")
+
+
+def stage_boundaries(cuts: dict[str, int | list[int] | None]) -> list[int]:
+    start, end = cuts.get("start"), cuts.get("end")
+    if not isinstance(start, int) or not isinstance(end, int):
+        raise ValueError("Set a stage start and end point first.")
+    return sorted({start, *cuts.get("middle", []), end})
+
+
+def empty_cuts() -> dict[str, int | list[int] | None]:
+    return {"start": None, "end": None, "middle": []}
+
+
+def ordered_cuts(cuts: dict[str, int | list[int] | None]) -> dict[str, int | list[int] | None]:
+    """Order boundaries along the route and keep middle points inside the stage."""
+    start, end = cuts.get("start"), cuts.get("end")
+    middle = sorted(set(cuts.get("middle", [])))
+    if isinstance(start, int) and isinstance(end, int):
+        start, end = sorted((start, end))
+        middle = [index for index in middle if start < index < end]
+    return {"start": start, "end": end, "middle": middle}
+
+
+def cut_summary(document: GPXDocument, cuts: dict[str, int | list[int] | None]) -> str:
+    start, end = cuts.get("start"), cuts.get("end")
+    middle_count = len(cuts.get("middle", []))
+    if not isinstance(start, int):
+        return "Choose “Set stage start”, then click the map."
+    if not isinstance(end, int):
+        return "Start set. Choose “Set stage end”, then click the map."
+    distance_km = (document.points[end].distance_m - document.points[start].distance_m) / 1_000
+    stage_count = middle_count + 1
+    return f"Stage range: points {start:,}–{end:,} · {distance_km:.2f} km · {stage_count} output stage(s)."
 
 
 def create_app() -> Dash:
@@ -145,7 +201,7 @@ def create_app() -> Dash:
     app.layout = html.Main(
         [
             html.H1("GPX Stage Editor"),
-            html.P("Select a stage with two map clicks or by dragging across the elevation profile."),
+            html.P("Set stage boundaries on the map, add optional split points, then download one GPX per stage."),
             dcc.Upload(
                 id="upload-gpx",
                 children=html.Div(["Drop a GPX file here or ", html.Strong("choose a file")]),
@@ -157,8 +213,8 @@ def create_app() -> Dash:
             ),
             html.Div(f"Loaded: {default_name}", id="file-status"),
             dcc.Store(id="file-store", data={"key": default_key}),
-            dcc.Store(id="selection-store"),
-            dcc.Store(id="map-start-store"),
+            dcc.Store(id="cut-store", data=empty_cuts()),
+            dcc.Store(id="map-mode-store"),
             html.H2("Route map"),
             dl.Map(
                 id="route-map",
@@ -167,14 +223,26 @@ def create_app() -> Dash:
                 children=[],
                 style={"height": "480px", "width": "100%", "marginBottom": "8px"},
             ),
-            html.Div("Click the map twice to select the start and end of a stage.", id="map-status"),
+            html.Div(
+                [
+                    html.Button("Set stage start", id="start-button", n_clicks=0),
+                    html.Button("Set stage end", id="end-button", n_clicks=0),
+                    html.Button("Add middle split", id="middle-button", n_clicks=0),
+                    html.Button("Undo last point", id="undo-button", n_clicks=0),
+                    html.Button("Reset points", id="reset-button", n_clicks=0),
+                    html.Button("Clean existing stages", id="clean-button", n_clicks=0),
+                    html.Button("Reverse path", id="reverse-button", n_clicks=0),
+                ],
+                style={"display": "flex", "flexWrap": "wrap", "gap": "10px", "marginBottom": "8px"},
+            ),
+            html.Div("Choose what to position, then click the map.", id="map-status"),
             dcc.Graph(id="profile", config={"displaylogo": False}),
-            html.Div("Drag across the profile to select a stage.", id="selection-status"),
+            html.Div("Or drag across the profile to set the complete stage range.", id="selection-status"),
             html.Div(
                 [
                     html.Button("Download selected stage", id="keep-button", n_clicks=0),
-                    html.Button("Download route without stage", id="remove-button", n_clicks=0),
-                    html.Button("Download split files (.zip)", id="split-button", n_clicks=0),
+                    html.Button("Download all stages (.zip)", id="stages-button", n_clicks=0),
+                    html.Button("Download one GPX with stages", id="staged-gpx-button", n_clicks=0),
                 ],
                 style={"display": "flex", "gap": "10px", "marginTop": "12px"},
             ),
@@ -202,106 +270,154 @@ def create_app() -> Dash:
         return {"key": key}, f"Loaded: {filename} ({len(document.points):,} track points)"
 
     @app.callback(
+        Output("file-store", "data", allow_duplicate=True),
+        Output("file-status", "children", allow_duplicate=True),
+        Input("clean-button", "n_clicks"),
+        Input("reverse-button", "n_clicks"),
+        State("file-store", "data"),
+        prevent_initial_call=True,
+    )
+    def edit_loaded_route(
+        _clean_clicks: int,
+        _reverse_clicks: int,
+        file_data: dict[str, str],
+    ):
+        filename, document = get_document(file_data["key"])
+        if ctx.triggered_id == "clean-button":
+            edited_content = document.without_stages()
+            action = "Existing stages removed"
+        else:
+            edited_content = document.reversed_path()
+            action = "Path reversed"
+        key = cache_document(filename, edited_content)
+        _, edited_document = get_document(key)
+        return {"key": key}, f"{action}: {filename} ({len(edited_document.points):,} track points)"
+
+    @app.callback(
         Output("profile", "figure"),
-        Output("selection-store", "data"),
-        Output("map-start-store", "data"),
         Input("file-store", "data"),
     )
     def render_document(file_data: dict[str, str]):
         _, document = get_document(file_data["key"])
         preview = document.preview()
-        return profile_figure(preview), None, None
+        return profile_figure(preview)
 
     @app.callback(
         Output("route-map", "children"),
         Output("route-map", "bounds"),
         Input("file-store", "data"),
-        Input("selection-store", "data"),
+        Input("cut-store", "data"),
     )
-    def render_route_map(file_data: dict[str, str], selection: dict[str, int] | None):
+    def render_route_map(file_data: dict[str, str], cuts: dict[str, int | list[int] | None]):
         _, document = get_document(file_data["key"])
-        return route_layers(document, selection), route_bounds(document)
+        return route_layers(document, cuts), route_bounds(document)
 
     @app.callback(
-        Output("selection-store", "data", allow_duplicate=True),
-        Output("map-start-store", "data", allow_duplicate=True),
+        Output("cut-store", "data"),
+        Output("map-mode-store", "data"),
+        Output("map-status", "children"),
         Output("selection-status", "children"),
         Input("profile", "selectedData"),
-        State("file-store", "data"),
-        prevent_initial_call=True,
-    )
-    def record_selection(selected_data: dict | None, file_data: dict[str, str]):
-        points = (selected_data or {}).get("points", [])
-        indexes = [point.get("customdata") for point in points if point.get("customdata") is not None]
-        if not indexes:
-            return no_update, no_update, "Drag across the profile to select a stage."
-        start, end = int(min(indexes)), int(max(indexes))
-        _, document = get_document(file_data["key"])
-        selected_distance = document.points[end].distance_m - document.points[start].distance_m
-        return {"start": start, "end": end}, None, (
-            f"Selected points {start:,}–{end:,} · {selected_distance / 1_000:.2f} km"
-        )
-
-    @app.callback(
-        Output("map-start-store", "data", allow_duplicate=True),
-        Output("selection-store", "data", allow_duplicate=True),
-        Output("map-status", "children"),
         Input("route-map", "clickData"),
-        State("file-store", "data"),
-        State("map-start-store", "data"),
-        prevent_initial_call=True,
+        Input("start-button", "n_clicks"),
+        Input("end-button", "n_clicks"),
+        Input("middle-button", "n_clicks"),
+        Input("undo-button", "n_clicks"),
+        Input("reset-button", "n_clicks"),
+        Input("file-store", "data"),
+        State("cut-store", "data"),
+        State("map-mode-store", "data"),
     )
-    def select_from_map(
+    def configure_cuts(
+        selected_data: dict | None,
         click_data: dict | None,
+        _start_clicks: int,
+        _end_clicks: int,
+        _middle_clicks: int,
+        _undo_clicks: int,
+        _reset_clicks: int,
         file_data: dict[str, str],
-        map_start: dict[str, int] | None,
+        current_cuts: dict[str, int | list[int] | None],
+        map_mode: str | None,
     ):
-        latlng = (click_data or {}).get("latlng")
-        if not latlng:
-            raise PreventUpdate
-        latitude, longitude = latlng["lat"], latlng["lng"]
+        trigger = ctx.triggered_id
         _, document = get_document(file_data["key"])
-        nearest = min(
-            document.points,
-            key=lambda point: (point.latitude - latitude) ** 2 + (point.longitude - longitude) ** 2,
-        )
-        if map_start is None:
-            return {"index": nearest.index}, no_update, (
-                f"Start set at point {nearest.index:,} · {nearest.distance_m / 1_000:.2f} km. "
-                "Click the end of the stage."
+        cuts = ordered_cuts(current_cuts or empty_cuts())
+        if trigger == "file-store":
+            return empty_cuts(), None, "Choose what to position, then click the map.", "Or drag across the profile to set the complete stage range."
+        if trigger == "start-button":
+            return cuts, "start", "Map mode: click the stage start point.", cut_summary(document, cuts)
+        if trigger == "end-button":
+            return cuts, "end", "Map mode: click the stage end point.", cut_summary(document, cuts)
+        if trigger == "middle-button":
+            if not isinstance(cuts.get("start"), int) or not isinstance(cuts.get("end"), int):
+                return cuts, None, "Set the stage start and end before adding middle splits.", cut_summary(document, cuts)
+            return cuts, "middle", "Map mode: click every additional split point.", cut_summary(document, cuts)
+        if trigger == "undo-button":
+            if cuts["middle"]:
+                cuts["middle"] = cuts["middle"][:-1]
+            elif cuts["end"] is not None:
+                cuts["end"] = None
+            elif cuts["start"] is not None:
+                cuts["start"] = None
+            return cuts, None, "Removed the last configured point.", cut_summary(document, cuts)
+        if trigger == "reset-button":
+            return empty_cuts(), None, "All stage points were reset.", "Choose “Set stage start”, then click the map."
+        if trigger == "profile":
+            indexes = [point.get("customdata") for point in (selected_data or {}).get("points", []) if point.get("customdata") is not None]
+            if not indexes:
+                raise PreventUpdate
+            cuts = {"start": int(min(indexes)), "end": int(max(indexes)), "middle": []}
+            return cuts, None, "Stage range set from the elevation profile.", cut_summary(document, cuts)
+        if trigger == "route-map":
+            latlng = (click_data or {}).get("latlng")
+            if not latlng or map_mode is None:
+                return cuts, map_mode, "Choose a point type before clicking the map.", cut_summary(document, cuts)
+            nearest = min(
+                document.points,
+                key=lambda point: (point.latitude - latlng["lat"]) ** 2 + (point.longitude - latlng["lng"]) ** 2,
             )
-        start, end = sorted((map_start["index"], nearest.index))
-        distance_m = document.points[end].distance_m - document.points[start].distance_m
-        return None, {"start": start, "end": end}, (
-            f"Map selection: points {start:,}–{end:,} · {distance_m / 1_000:.2f} km."
-        )
+            if map_mode == "start":
+                cuts["start"] = nearest.index
+            elif map_mode == "end":
+                cuts["end"] = nearest.index
+            else:
+                cuts["middle"] = [*cuts["middle"], nearest.index]
+            cuts = ordered_cuts(cuts)
+            next_mode = "middle" if map_mode == "middle" else None
+            return cuts, next_mode, f"Set {map_mode} at point {nearest.index:,}.", cut_summary(document, cuts)
+        raise PreventUpdate
 
     @app.callback(
         Output("download", "data"),
         Input("keep-button", "n_clicks"),
-        Input("remove-button", "n_clicks"),
-        Input("split-button", "n_clicks"),
+        Input("stages-button", "n_clicks"),
+        Input("staged-gpx-button", "n_clicks"),
         State("file-store", "data"),
-        State("selection-store", "data"),
+        State("cut-store", "data"),
         prevent_initial_call=True,
     )
     def download_edit(
         _keep_clicks: int,
-        _remove_clicks: int,
-        _split_clicks: int,
+        _stages_clicks: int,
+        _staged_gpx_clicks: int,
         file_data: dict[str, str],
-        selection: dict[str, int] | None,
+        cuts: dict[str, int | list[int] | None],
     ):
-        if not selection:
-            raise PreventUpdate
         filename, document = get_document(file_data["key"])
-        start, end = selection["start"], selection["end"]
         stem = Path(filename).stem
+        try:
+            boundaries = stage_boundaries(cuts)
+        except ValueError:
+            raise PreventUpdate
+        start, end = boundaries[0], boundaries[-1]
         if ctx.triggered_id == "keep-button":
             return make_download(document.keep_range(start, end), f"{stem}_stage.gpx")
-        if ctx.triggered_id == "remove-button":
-            return make_download(document.remove_range(start, end), f"{stem}_without_stage.gpx")
-        return split_download(document, start, end, stem)
+        if ctx.triggered_id == "stages-button":
+            return stages_download(document, cuts, stem)
+        if ctx.triggered_id == "staged-gpx-button":
+            return make_download(document.with_stages(boundaries), f"{stem}_with_stages.gpx")
+        raise PreventUpdate
 
     return app
 
